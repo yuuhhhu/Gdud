@@ -1,0 +1,73 @@
+name: Build MD VPN
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Unpack project
+        run: unzip -q md-vpn.zip
+
+      - name: Get Xray core library
+        working-directory: md-vpn
+        run: |
+          mkdir -p app/libs
+          curl -fL https://github.com/2dust/AndroidLibXrayLite/releases/latest/download/libv2ray.aar -o app/libs/libv2ray.aar
+          ls -lh app/libs
+
+      - name: Build
+        working-directory: md-vpn
+        run: gradle assembleRelease bundleRelease --no-daemon
+
+      - name: Prepare keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > md.jks
+            echo "KS_PASS=$KEYSTORE_PASSWORD" >> $GITHUB_ENV
+            echo "KS_ALIAS=$KEY_ALIAS" >> $GITHUB_ENV
+          else
+            keytool -genkey -keystore md.jks -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias md -storepass md123456 -keypass md123456 -dname "CN=MD, O=MD, C=EG"
+            echo "KS_PASS=md123456" >> $GITHUB_ENV
+            echo "KS_ALIAS=md" >> $GITHUB_ENV
+          fi
+
+      - name: Sign
+        run: |
+          mkdir -p out
+          TOOLS=$ANDROID_HOME/build-tools/$(ls $ANDROID_HOME/build-tools | sort -V | tail -1)
+          for apk in $(find md-vpn/app/build/outputs/apk -name "*.apk"); do
+            $TOOLS/zipalign -p -f 4 "$apk" "$apk.aligned"
+            $TOOLS/apksigner sign --ks md.jks --ks-key-alias "$KS_ALIAS" \
+              --ks-pass pass:"$KS_PASS" --key-pass pass:"$KS_PASS" \
+              --out "out/$(basename $apk)" "$apk.aligned"
+          done
+          for aab in $(find md-vpn/app/build/outputs/bundle -name "*.aab"); do
+            jarsigner -keystore md.jks -storepass "$KS_PASS" -keypass "$KS_PASS" "$aab" "$KS_ALIAS"
+            cp "$aab" out/
+          done
+          ls -lh out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MD-build
+          path: out/
